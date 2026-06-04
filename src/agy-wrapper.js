@@ -1,7 +1,8 @@
 import { spawn } from 'child_process';
 import config from './config.js';
+import { listConversations } from './sessions.js';
 
-// Regex to strip ANSI colors/cursor escape codes
+// Regex to strip ANSI colors and cursor control escape codes
 const ANSI_REGEX = /[\u001b\u009b][[()#;?]*(?:[0-9]{1,4}(?:;[0-9]{0,4})*)?[0-9A-ORZcf-nqry=><]/g;
 
 function stripAnsi(text) {
@@ -14,7 +15,7 @@ export class AgySession {
    * @param {object} callbacks - Callback triggers for UI updates
    * @param {function} callbacks.onOutput - Sent text blocks
    * @param {function} callbacks.onPermissionRequired - Command approval hook
-   * @param {function} callbacks.onPromptRequired - Awaiting prompt trigger
+   * @param {function} callbacks.onNewConversationCreated - Saves the new session ID
    * @param {function} callbacks.onExit - Agy process exited
    */
   constructor(chatId, callbacks) {
@@ -25,30 +26,32 @@ export class AgySession {
     this.debounceTimer = null;
     this.state = 'idle'; // idle, running, awaiting_permission, closed
     this.pendingPermissionDetails = null;
+    this.conversationId = null;
   }
 
   /**
-   * Starts a new or continued agy process
+   * Spawns agy in print mode to process a single user prompt
+   * @param {string} promptText - The user query
    * @param {string} conversationId - Optional past session UUID to resume
    */
-  start(conversationId = null) {
+  start(promptText, conversationId = null) {
     if (this.process) {
       console.warn(`[AgySession][${this.chatId}] Process already active.`);
       return;
     }
 
+    this.conversationId = conversationId;
     const args = [];
+    
     if (conversationId) {
       args.push('--conversation', conversationId);
-    } else {
-      // Start a fresh interactive session
-      // Wait, we can pass --prompt-interactive if we want, or just start raw
-      args.push('--prompt-interactive', 'Comece uma nova conversa de trabalho.');
     }
-
-    console.log(`[AgySession][${this.chatId}] Spawning: ${config.agyBin} ${args.join(' ')}`);
     
-    // Spawn with shell true or false (false is safer on VPS)
+    // Run in print mode (non-interactive prompt execution) to avoid TUI drawing
+    args.push('--print', promptText);
+
+    console.log(`[AgySession][${this.chatId}] Spawning agy in print mode: ${config.agyBin} ${args.join(' ')}`);
+    
     this.process = spawn(config.agyBin, args, {
       shell: false,
       env: { ...process.env, PAGER: 'cat' }
@@ -63,6 +66,23 @@ export class AgySession {
       console.log(`[AgySession][${this.chatId}] Process exited with code ${code}`);
       this.state = 'closed';
       this.flushBuffer();
+
+      // If we started a new conversation, locate its ID
+      if (code === 0 && !this.conversationId) {
+        try {
+          const conversations = listConversations();
+          if (conversations.length > 0) {
+            const newConvId = conversations[0].id;
+            console.log(`[AgySession][${this.chatId}] Detected new conversation ID: ${newConvId}`);
+            if (this.callbacks.onNewConversationCreated) {
+              this.callbacks.onNewConversationCreated(newConvId);
+            }
+          }
+        } catch (e) {
+          console.error('Error finding new conversation ID:', e);
+        }
+      }
+
       if (this.callbacks.onExit) {
         this.callbacks.onExit(code);
       }
@@ -89,16 +109,15 @@ export class AgySession {
     // Analyze lines for permission prompts or waiting prompts
     this.analyzeBufferForPrompts(cleanText);
 
-    // Debounce Telegram messages so we send formatted blocks rather than typing characters
+    // Debounce Telegram messages
     if (this.debounceTimer) clearTimeout(this.debounceTimer);
     
-    // If we are awaiting permission, flush immediately to inform the user
     const flushDelay = this.state === 'awaiting_permission' ? 100 : 800;
     this.debounceTimer = setTimeout(() => this.flushBuffer(), flushDelay);
   }
 
   /**
-   * Checks if stdout contains a permission block or is waiting for next message
+   * Checks if stdout contains a permission block
    */
   analyzeBufferForPrompts(newText) {
     const lines = newText.split('\n');
@@ -106,8 +125,7 @@ export class AgySession {
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i].trim();
 
-      // Check if it's asking for tool/command execution approval
-      // Example: "Do you want to run..." or "Allow command execution?" or "[y/N]"
+      // Intercept permission requests (run command, read file, etc.)
       if (
         (line.includes('[y/N]') || line.includes('(y/n)') || line.includes('[Y/n]') || line.includes('[Allow/Deny]')) &&
         (line.toLowerCase().includes('run') || 
@@ -118,15 +136,10 @@ export class AgySession {
       ) {
         this.state = 'awaiting_permission';
         
-        // Try to locate the command being requested.
-        // Usually, the CLI prints the command on the preceding line or lines
-        let command = 'Comando desconhecido';
-        
-        // Search backwards in the accumulated lines or current chunk
+        // Find preceding context lines representing the command details
         const fullBufferLines = this.outputBuffer.split('\n');
-        // Let's inspect the last 5 lines for commands or details
         const contextLines = fullBufferLines.slice(-6);
-        command = contextLines.join('\n').trim();
+        const command = contextLines.join('\n').trim();
 
         this.pendingPermissionDetails = { command };
         
@@ -135,33 +148,7 @@ export class AgySession {
         }
         break;
       }
-      
-      // Check if it's waiting for standard user prompt
-      // Example: "You (Enter your message):" or "You:"
-      if (
-        line.toLowerCase().includes('you (enter your message):') || 
-        line.toLowerCase().includes('enter a prompt:') ||
-        line === 'You:'
-      ) {
-        this.state = 'idle';
-        if (this.callbacks.onPromptRequired) {
-          this.callbacks.onPromptRequired();
-        }
-      }
     }
-  }
-
-  /**
-   * Writes text message to the agy process stdin
-   */
-  sendPrompt(message) {
-    if (!this.process || this.state === 'closed') {
-      throw new Error('Sessão encerrada ou inativa.');
-    }
-    
-    console.log(`[AgySession][${this.chatId}] Writing prompt:`, message);
-    this.state = 'running';
-    this.process.stdin.write(message + '\n');
   }
 
   /**
@@ -189,9 +176,15 @@ export class AgySession {
 
     let textToSend = this.outputBuffer;
     
-    // Strip standard prompt footers to keep Telegram output clean
+    // Clean terminal noise and prompt artifacts
     textToSend = textToSend.replace(/You \(Enter your message\):/gi, '');
     textToSend = textToSend.replace(/You:/g, '');
+
+    // Skip printing standard system updates that clog the chat UI (like trailing spaces/escape lines)
+    if (textToSend.trim().length < 4 && (textToSend.includes('q') || textToSend.includes('p'))) {
+      this.outputBuffer = '';
+      return;
+    }
 
     if (textToSend.trim() && this.callbacks.onOutput) {
       this.callbacks.onOutput(textToSend);

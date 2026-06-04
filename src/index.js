@@ -10,8 +10,11 @@ if (!config.telegramToken) {
 
 const bot = new Telegraf(config.telegramToken);
 
-// Map of active chat sessions: chatId -> AgySession
+// Map of active process sessions: chatId -> AgySession
 const activeSessions = new Map();
+
+// Map of active conversation IDs: chatId -> conversationId
+const userActiveConversations = new Map();
 
 // Helper to split long text for Telegram
 function splitText(text, limit = 4000) {
@@ -51,7 +54,7 @@ bot.use(async (ctx, next) => {
   await next();
 });
 
-// typing indicator control
+// Typing indicator control
 const typingIntervals = new Map();
 
 function startTyping(ctx, chatId) {
@@ -73,17 +76,12 @@ function stopTyping(chatId) {
 /**
  * Gets or creates the agy session wrapper for a chat
  */
-function getOrCreateSession(ctx, chatId) {
-  if (activeSessions.has(chatId)) {
-    return activeSessions.get(chatId);
-  }
-
+function createSession(ctx, chatId, userMessage, conversationId) {
   const session = new AgySession(chatId, {
     onOutput: async (text) => {
-      stopTyping(chatId);
+      // Send as markdown, fallback to plain text if parse fails
       const chunks = splitText(text);
       for (const chunk of chunks) {
-        // Send as markdown, fall back to plain text if markdown parsing fails
         try {
           await ctx.reply(chunk, { parse_mode: 'Markdown' });
         } catch (e) {
@@ -109,19 +107,22 @@ function getOrCreateSession(ctx, chatId) {
       );
     },
 
-    onPromptRequired: () => {
-      stopTyping(chatId);
-      ctx.reply('💡 _O Antigravity terminou a tarefa e está aguardando você..._', { parse_mode: 'Markdown' });
+    onNewConversationCreated: (newId) => {
+      userActiveConversations.set(chatId, newId);
+      console.log(`[BOT][${chatId}] Saved new conversation ID to session: ${newId}`);
     },
 
     onExit: (code) => {
       stopTyping(chatId);
       activeSessions.delete(chatId);
-      ctx.reply(`⏹️ *Processo Antigravity finalizado* (código: ${code}).`, { parse_mode: 'Markdown' });
+      if (code !== 0 && code !== 124) {
+        ctx.reply(`⏹️ *Processo Antigravity finalizado com aviso* (código: ${code}).`, { parse_mode: 'Markdown' });
+      }
     }
   });
 
   activeSessions.set(chatId, session);
+  session.start(userMessage, conversationId);
   return session;
 }
 
@@ -129,13 +130,13 @@ function getOrCreateSession(ctx, chatId) {
 bot.command('start', (ctx) => {
   const welcome = `🛸 *Antigravity Telegram Gateway*\n\n` +
     `Este bot está conectado ao executável do *Antigravity CLI* (\`agy\`) rodando neste servidor VPS.\n\n` +
-    `Você pode conversar com ele remotamente, e aprovar ou rejeitar comandos sugeridos pelo agente em tempo real!\n\n` +
+    `Ele foi configurado no modo *Print-Mode* (sem TUI visual), garantindo respostas limpas em Markdown direto no seu chat!\n\n` +
     `*Comandos de Sessão:*\n` +
-    `• /new - Inicia uma nova conversa com o Antigravity\n` +
-    `• /sessions - Lista as conversas anteriores guardadas no disco e permite retomá-las\n` +
+    `• /new - Inicia uma nova conversa do zero\n` +
+    `• /sessions - Lista e retoma conversas antigas da VPS\n` +
     `• /status - Mostra o estado atual do agente\n` +
     `• /kill - Encerra o processo atual forçadamente` +
-    `\n\nEnvie qualquer mensagem para começar!`;
+    `\n\nEnvie qualquer mensagem para começar! Por padrão, ele continuará a conversa mais recente.`;
   ctx.reply(welcome, { parse_mode: 'Markdown' });
 });
 
@@ -143,15 +144,12 @@ bot.command('new', (ctx) => {
   const chatId = ctx.chat.id;
   
   if (activeSessions.has(chatId)) {
-    const session = activeSessions.get(chatId);
-    session.kill();
+    activeSessions.get(chatId).kill();
     activeSessions.delete(chatId);
   }
 
-  ctx.reply('🔄 Inicializando nova sessão do Antigravity...');
-  const session = getOrCreateSession(ctx, chatId);
-  startTyping(ctx, chatId);
-  session.start();
+  userActiveConversations.delete(chatId);
+  ctx.reply('🔄 Nova conversa configurada. Mande sua primeira mensagem para iniciar!');
 });
 
 bot.command('sessions', (ctx) => {
@@ -161,9 +159,8 @@ bot.command('sessions', (ctx) => {
     return ctx.reply('📂 Nenhuma conversa anterior encontrada no diretório brain.');
   }
 
-  // Create keyboard buttons for the 8 most recent conversations
+  // Create buttons for the 8 most recent conversations
   const buttons = conversations.slice(0, 8).map(conv => {
-    // Label consists of a snippet title
     return [Markup.button.callback(`💬 ${conv.title}`, `resume_${conv.id}`)];
   });
 
@@ -177,12 +174,13 @@ bot.command('sessions', (ctx) => {
 bot.command('status', (ctx) => {
   const chatId = ctx.chat.id;
   const session = activeSessions.get(chatId);
+  const activeConvId = userActiveConversations.get(chatId) || 'Nenhuma (continuará a última)';
 
   if (!session) {
-    return ctx.reply('💤 *Estado:* Inativo. Nenhuma sessão ativa no momento.');
+    ctx.reply(`💤 *Estado:* Inativo.\n*Conversa ativa:* \`${activeConvId}\``, { parse_mode: 'Markdown' });
+  } else {
+    ctx.reply(`🛸 *Estado:* Rodando (\`${session.state}\`)\n*Conversa ativa:* \`${activeConvId}\``, { parse_mode: 'Markdown' });
   }
-
-  ctx.reply(`🛸 *Estado:* \`${session.state}\``);
 });
 
 bot.command('kill', (ctx) => {
@@ -198,13 +196,14 @@ bot.command('kill', (ctx) => {
   }
 });
 
-// Inline action routing
+// Inline action routing (approvals)
 bot.action('approve_yes', async (ctx) => {
   const chatId = ctx.chat.id;
   const session = activeSessions.get(chatId);
 
   if (session && session.state === 'awaiting_permission') {
     await ctx.editMessageText('✅ _Permissão Aprovada! Enviando ao agente..._');
+    startTyping(ctx, chatId);
     session.approvePermission(true);
   } else {
     await ctx.answerCbQuery('Nenhuma solicitação de permissão pendente.');
@@ -233,11 +232,8 @@ bot.action(/^resume_(.+)$/, async (ctx) => {
     activeSessions.delete(chatId);
   }
 
-  await ctx.editMessageText(`🔄 Retomando sessão ID \`${conversationId.substring(0, 8)}...\`...`, { parse_mode: 'Markdown' });
-  
-  const session = getOrCreateSession(ctx, chatId);
-  startTyping(ctx, chatId);
-  session.start(conversationId);
+  userActiveConversations.set(chatId, conversationId);
+  await ctx.editMessageText(`✅ Sessão ID \`${conversationId.substring(0, 8)}...\` definida como ativa. Envie uma mensagem para continuar!`, { parse_mode: 'Markdown' });
 });
 
 // Normal message router
@@ -247,44 +243,45 @@ bot.on('text', (ctx) => {
 
   if (messageText.startsWith('/')) return;
 
-  const session = getOrCreateSession(ctx, chatId);
-
-  if (session.state === 'closed' || session.state === 'idle') {
-    // If process exited or hasn't started, initialize it now
-    ctx.reply('🔄 Iniciando Antigravity...');
-    startTyping(ctx, chatId);
-    session.start();
-    // Wait slightly for spawn to register, then send the first prompt
-    setTimeout(() => {
-      try {
-        session.sendPrompt(messageText);
-      } catch (err) {
-        ctx.reply(`❌ Falha: ${err.message}`);
-      }
-    }, 1200);
-  } else if (session.state === 'awaiting_permission') {
-    ctx.reply('⏳ Por favor, aprove ou rejeite a permissão pendente usando os botões na tela.');
-  } else {
-    // State is 'running' or general prompt input
-    startTyping(ctx, chatId);
-    try {
-      session.sendPrompt(messageText);
-    } catch (err) {
-      stopTyping(chatId);
-      ctx.reply(`❌ Falha ao enviar comando: ${err.message}`);
+  // If a session is already active
+  if (activeSessions.has(chatId)) {
+    const session = activeSessions.get(chatId);
+    if (session.state === 'awaiting_permission') {
+      return ctx.reply('⏳ Por favor, aprove ou rejeite a permissão pendente usando os botões na tela.');
+    } else {
+      return ctx.reply('⏳ O Antigravity já está processando sua mensagem anterior. Aguarde ele terminar.');
     }
   }
+
+  // Resolve the conversation ID to use
+  let conversationId = userActiveConversations.get(chatId);
+  
+  if (!conversationId) {
+    // If not in memory, try to load the most recent conversation from disk (auto-resume default)
+    try {
+      const conversations = listConversations();
+      if (conversations.length > 0) {
+        conversationId = conversations[0].id;
+        userActiveConversations.set(chatId, conversationId);
+        console.log(`[BOT][${chatId}] Auto-resumed most recent conversation ID: ${conversationId}`);
+      }
+    } catch (e) {
+      console.error('Error auto-resuming conversation:', e);
+    }
+  }
+
+  startTyping(ctx, chatId);
+  createSession(ctx, chatId, messageText, conversationId);
 });
 
 bot.launch().then(() => {
-  console.log('🛸 Antigravity Telegram Gateway started successfully!');
+  console.log('🛸 Antigravity Telegram Gateway started successfully in non-TUI mode!');
   console.log(`Scanning brain directory: ${config.brainDir}`);
 }).catch(err => {
   console.error('Launch failed:', err);
 });
 
 process.once('SIGINT', () => {
-  // Terminate all sessions
   for (const session of activeSessions.values()) {
     session.kill();
   }
